@@ -1,158 +1,47 @@
+"""
+D3tect — Phishing Email & Live Inbox Threat Intelligence Analyzer.
+
+Usage:
+  1. Launch Web Dashboard GUI (default):
+       python D3tect.py
+       python D3tect.py --port 8080
+
+  2. Scan a single .eml file in CLI mode:
+       python D3tect.py suspicious.eml
+"""
+
 import argparse
-import os
-import re
 import sys
-import time
-from email import policy
-from email.parser import BytesParser
-from html.parser import HTMLParser
 
-import requests
-from dotenv import load_dotenv
-
-load_dotenv()
-VT_API_KEY = os.getenv("VIRUSTOTAL_API_KEY")
-
-VT_URL_ENDPOINT = "https://www.virustotal.com/api/v3/urls"
-REQUEST_TIMEOUT = 30            # seconds before a request gives up
-MIN_SECONDS_BETWEEN_CALLS = 15  # free VT API = 4 requests/minute
-MAX_POLLS = 8                   # how many times to wait for a report to finish
-
-URL_REGEX = re.compile(r'(?:https?://|www\.)[^\s<>"\']+', re.IGNORECASE)
-TRAILING_JUNK = ".,;:!?)]}'\""
-
-_last_call = 0.0
+from d3tect.config import get_api_keys
+from d3tect.intel import scan_ip_abuseipdb, scan_url_urlscan, scan_url_virustotal
+from d3tect.parser import extract_ips, extract_urls, parse_eml_file
+from d3tect.server import run_web_dashboard
 
 
-# ---------------------------------------------------------------- email parsing
-class HrefParser(HTMLParser):
-    """Collects every link from <a href="..."> tags in an HTML body."""
-
-    def __init__(self):
-        super().__init__()
-        self.links = []
-
-    def handle_starttag(self, tag, attrs):
-        if tag in ("a", "area"):
-            for name, value in attrs:
-                if name == "href" and value:
-                    self.links.append(value.strip())
+def _configure_utf8_stdout() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 
-def mail_inspector(file_path):
-    try:
-        with open(file_path, "rb") as f:
-            msg = BytesParser(policy=policy.default).parse(f)
-        print(f"[+] Successfully unrolled the scroll: {file_path}")
-        return msg
-    except FileNotFoundError:
-        print(f"[-] Alas! No such scroll was found at path: {file_path}")
-        return None
+def print_vt_verdict(target: str, res: dict) -> None:
+    malicious = res.get("malicious", 0)
+    suspicious = res.get("suspicious", 0)
+    harmless = res.get("harmless", 0)
+    undetected = res.get("undetected", 0)
 
-
-def get_part_text(part):
-    """Decode a part using its declared charset; fall back to lenient decoding."""
-    try:
-        return part.get_content()
-    except Exception:
-        payload = part.get_payload(decode=True) or b""
-        return payload.decode("utf-8", errors="ignore")
-
-
-def normalize_url(url):
-    url = url.strip().rstrip(TRAILING_JUNK)
-    if url.lower().startswith("www."):
-        url = "http://" + url
-    return url
-
-
-def extract_urls(msg):
-    """Pull URLs from both text/plain and text/html parts (deduplicated, in order)."""
-    found = []
-
-    for part in msg.walk():
-        if part.is_multipart() or part.get_content_disposition() == "attachment":
-            continue
-
-        ctype = part.get_content_type()
-        if ctype == "text/plain":
-            found.extend(URL_REGEX.findall(get_part_text(part)))
-        elif ctype == "text/html":
-            parser = HrefParser()
-            parser.feed(get_part_text(part))
-            found.extend(parser.links)
-
-    urls, seen = [], set()
-    for raw in found:
-        url = normalize_url(raw)
-        if not url.lower().startswith(("http://", "https://")):
-            continue  # skips mailto:, tel:, #anchors, etc.
-        if url not in seen:
-            seen.add(url)
-            urls.append(url)
-    return urls
-
-
-# ------------------------------------------------------------------- VirusTotal
-def throttle():
-    """Keep us under the free-tier rate limit."""
-    global _last_call
-    wait = MIN_SECONDS_BETWEEN_CALLS - (time.monotonic() - _last_call)
-    if wait > 0:
-        time.sleep(wait)
-    _last_call = time.monotonic()
-
-
-def vt_request(method, url, api_key, **kwargs):
-    headers = {"accept": "application/json", "x-apikey": api_key}
-    for attempt in range(2):
-        throttle()
-        response = requests.request(
-            method, url, headers=headers, timeout=REQUEST_TIMEOUT, **kwargs
-        )
-        if response.status_code == 429 and attempt == 0:
-            print("[!] Rate limit hit, resting for 60 seconds...")
-            time.sleep(60)
-            continue
-        response.raise_for_status()
-        return response.json()
-
-
-def check_virustotal(target_url, api_key):
-    """Submit a URL for scanning (POST)."""
-    return vt_request("POST", VT_URL_ENDPOINT, api_key, data={"url": target_url})
-
-
-def get_analysis_report(analysis_url, api_key):
-    """Fetch an analysis report (GET)."""
-    return vt_request("GET", analysis_url, api_key)
-
-
-def wait_for_report(analysis_url, api_key):
-    """VirusTotal scans asynchronously - poll until the analysis is 'completed'."""
-    for _ in range(MAX_POLLS):
-        report = get_analysis_report(analysis_url, api_key)
-        status = report.get("data", {}).get("attributes", {}).get("status")
-        if status == "completed":
-            return report
-        print(f"    ...status is '{status}', waiting for the oracle...")
-    return None
-
-
-def print_verdict(target, stats):
-    malicious = stats.get("malicious", 0)
-    suspicious = stats.get("suspicious", 0)
-    harmless = stats.get("harmless", 0)
-    undetected = stats.get("undetected", 0)
-
-    print("\n" + "=" * 40)
-    print("       VIRUSTOTAL SECURITY VERDICT       ")
-    print("=" * 40)
+    print("\n" + "=" * 45)
+    print("         VIRUSTOTAL SECURITY VERDICT         ")
+    print("=" * 45)
     print(f"Target URL : {target}")
     print(f"Malicious  : {malicious} engines flagged this")
     print(f"Suspicious : {suspicious} engines found it odd")
     print(f"Harmless   : {harmless} engines cleared it")
     print(f"Undetected : {undetected} engines had no data")
+    print(f"Report     : {res.get('permalink', 'N/A')}")
 
     if malicious > 0:
         print("\n🚨 WARNING: Malicious indicators detected! Exercise extreme caution!")
@@ -160,51 +49,162 @@ def print_verdict(target, stats):
         print("\n⚠️  CAUTION: Some engines found this link suspicious.")
     else:
         print("\n✅ No engine flagged this link (not a guarantee of safety).")
-    print("=" * 40 + "\n")
+    print("=" * 45 + "\n")
 
 
-# ------------------------------------------------------------------------ main
-def main():
-    parser = argparse.ArgumentParser(description="Scan URLs in an .eml file with VirusTotal")
-    parser.add_argument("eml_path", help="path to the .eml file")
-    args = parser.parse_args()
+def print_urlscan_verdict(target: str, res: dict) -> None:
+    score = res.get("score", 0)
+    malicious = res.get("malicious", False)
+    categories = ", ".join(res.get("categories", [])) or "None"
+    brands = ", ".join(res.get("brands", [])) or "None"
 
-    if not VT_API_KEY:
-        sys.exit("[-] VIRUSTOTAL_API_KEY is missing. Add it to your .env file.")
+    print("\n" + "=" * 45)
+    print("          URLSCAN.IO SECURITY VERDICT        ")
+    print("=" * 45)
+    print(f"Target URL : {target}")
+    print(f"Risk Score : {score} / 100")
+    print(f"Malicious  : {'YES' if malicious else 'No'}")
+    print(f"Categories : {categories}")
+    print(f"Brands     : {brands}")
+    print(f"Server IP  : {res.get('server_ip', 'N/A')} ({res.get('country', 'N/A')})")
+    print(f"Full Report: {res.get('report_url') or 'N/A'}")
 
-    msg = mail_inspector(args.eml_path)
-    if not msg:
-        sys.exit(1)
+    if malicious or score >= 50:
+        print("\n🚨 WARNING: urlscan.io flagged this URL as malicious/high-risk!")
+    elif score > 0:
+        print("\n⚠️  CAUTION: urlscan.io assigned a non-zero risk score.")
+    else:
+        print("\n✅ urlscan.io did not detect malicious activity.")
+    print("=" * 45 + "\n")
+
+
+def print_abuseipdb_verdict(ip: str, sources: list[str], res: dict) -> None:
+    score = res.get("abuse_score", 0)
+    total_reports = res.get("total_reports", 0)
+    distinct_users = res.get("distinct_users", 0)
+    is_tor = res.get("is_tor", False)
+
+    print("\n" + "=" * 45)
+    print("          ABUSEIPDB SECURITY VERDICT         ")
+    print("=" * 45)
+    print(f"IP Address       : {ip}")
+    print(f"Found In         : {', '.join(sources)}")
+    print(f"Abuse Confidence : {score}%")
+    print(f"Total Reports    : {total_reports} (from {distinct_users} distinct reporters)")
+    print(f"Last Reported    : {res.get('last_reported', 'Never')}")
+    print(f"ISP / Org        : {res.get('isp', 'Unknown')} ({res.get('domain', 'N/A')})")
+    print(f"Country          : {res.get('country', 'Unknown')}")
+    print(f"Usage Type       : {res.get('usage_type', 'Unknown')}{' [TOR EXIT NODE]' if is_tor else ''}")
+
+    if score >= 50 or is_tor:
+        print("\n🚨 WARNING: High abuse confidence or Tor exit node detected!")
+    elif score > 0 or total_reports > 0:
+        print("\n⚠️  CAUTION: This IP has prior abuse reports on record.")
+    else:
+        print("\n✅ Clean: 0% abuse confidence on AbuseIPDB.")
+    print("=" * 45 + "\n")
+
+
+def run_cli(eml_path: str) -> None:
+    keys = get_api_keys()
+    vt_key = keys["virustotal"]
+    us_key = keys["urlscan"]
+    ab_key = keys["abuseipdb"]
+
+    if not any([vt_key, us_key, ab_key]):
+        sys.exit(
+            "[-] No API keys found! Add VIRUSTOTAL_API_KEY, URLSCAN_API_KEY (or SCAN_IO_API_KEY), "
+            "and/or ABUSEIPDB_API_KEY to your .env file."
+        )
+
+    missing_keys = []
+    if not vt_key:
+        missing_keys.append("VIRUSTOTAL_API_KEY")
+    if not us_key:
+        missing_keys.append("URLSCAN_API_KEY")
+    if not ab_key:
+        missing_keys.append("ABUSEIPDB_API_KEY")
+    if missing_keys:
+        print(f"[!] Note: Missing optional key(s) in .env (those checks will be skipped): {', '.join(missing_keys)}")
+
+    try:
+        msg = parse_eml_file(eml_path)
+        print(f"[+] Successfully unrolled the scroll: {eml_path}")
+    except FileNotFoundError:
+        sys.exit(f"[-] Alas! No such scroll was found at path: {eml_path}")
 
     urls_found = extract_urls(msg)
+    ip_sources = extract_ips(msg, urls_found, resolve_dns=True)
+
     if not urls_found:
         print("[-] No URLs found within this scroll.")
+    else:
+        print(f"[+] Total unique URLs harvested: {len(urls_found)}")
+        print("[+] Commencing URL inspection...\n")
+
+        for index, target in enumerate(urls_found, start=1):
+            print(f"--- Inspecting Link [{index}/{len(urls_found)}] ---")
+            print(f"Target URL : {target}")
+
+            if vt_key:
+                vt_res = scan_url_virustotal(
+                    target, vt_key, on_progress=lambda m: print(f"    ...{m}")
+                )
+                if vt_res.get("status") == "ok":
+                    print_vt_verdict(target, vt_res)
+                else:
+                    print(f"[-] VirusTotal issue: {vt_res.get('error', 'Timed out')}\n")
+
+            if us_key:
+                us_res = scan_url_urlscan(
+                    target, us_key, on_progress=lambda m: print(f"    ...{m}")
+                )
+                if us_res.get("status") == "ok":
+                    print_urlscan_verdict(target, us_res)
+                elif us_res.get("status") == "skipped_by_api":
+                    print(f"[!] {us_res.get('note')}\n")
+                else:
+                    print(f"[-] urlscan.io issue: {us_res.get('error', 'In progress')} ({us_res.get('report_url', '')})\n")
+
+    if not ab_key:
         return
 
-    print(f"[+] Total unique URLs harvested: {len(urls_found)}")
-    print("[+] Commencing inspection of all paths...\n")
+    if not ip_sources:
+        print("[-] No public IP addresses found in headers, body, or URL hosts.")
+        return
 
-    for index, target in enumerate(urls_found, start=1):
-        print(f"--- Inspecting Link [{index}/{len(urls_found)}] ---")
-        print(f"Target URL : {target}")
+    print(f"[+] Total unique public IPs harvested: {len(ip_sources)}")
+    print("[+] Commencing AbuseIPDB inspection...\n")
 
-        try:
-            submit_result = check_virustotal(target, VT_API_KEY)
-            analysis_link = submit_result["data"]["links"]["self"]
-            print("[+] Waiting for the oracle's judgment...")
+    for index, (ip, sources) in enumerate(ip_sources.items(), start=1):
+        print(f"--- Inspecting IP [{index}/{len(ip_sources)}]: {ip} ---")
+        ab_res = scan_ip_abuseipdb(ip, ab_key)
+        if ab_res.get("status") == "ok":
+            print_abuseipdb_verdict(ip, sources, ab_res)
+        else:
+            print(f"[-] AbuseIPDB issue for {ip}: {ab_res.get('error')}\n")
 
-            report = wait_for_report(analysis_link, VT_API_KEY)
-            if report is None:
-                print("[-] The oracle took too long. Try this link again later.\n")
-                continue
 
-            stats = report["data"]["attributes"]["stats"]
-            print_verdict(target, stats)
+def main() -> None:
+    _configure_utf8_stdout()
+    parser = argparse.ArgumentParser(
+        description="D3tect — Phishing Email & Live Inbox Security Analyzer (Web GUI + CLI)"
+    )
+    parser.add_argument(
+        "eml_path",
+        nargs="?",
+        help="Optional path to an .eml file for CLI scanning. Omit to launch the Web Dashboard GUI.",
+    )
+    parser.add_argument("--gui", action="store_true", help="Launch the local Web Dashboard GUI")
+    parser.add_argument("--host", default="127.0.0.1", help="Host address for Web Dashboard (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8080, help="Port for Web Dashboard (default: 8080)")
+    parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser on startup")
+    args = parser.parse_args()
 
-        except requests.exceptions.RequestException as e:
-            print(f"[-] Network/API error: {e}\n")
-        except (KeyError, ValueError):
-            print("[-] Alas, the oracle returned an unexpected response.\n")
+    if args.eml_path and not args.gui:
+        run_cli(args.eml_path)
+    else:
+        run_web_dashboard(host=args.host, port=args.port, open_browser=not args.no_browser)
 
 
 if __name__ == "__main__":
